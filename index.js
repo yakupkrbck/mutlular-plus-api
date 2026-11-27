@@ -1483,6 +1483,35 @@ async function handlePush(request, env, cors, path) {
     const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { 'Content-Type': 'application/json; charset=utf-8', ...cors } });
     if (!env || !env.FCM_SERVICE_ACCOUNT)
         return json({ success: false, error: 'push_not_configured' }, 503);
+    // ---- Üye olmayan ziyaretçi cihazı: yalnızca genel "tum" konusuna abone edilir (oturum gerekmez).
+    // Kişiye özel / usta / yönetim konuları bu yoldan verilmez; üye olunca /api/push/register aynı jetonu bağlar.
+    if (path === '/api/push/register-anon') {
+        const ip = request.headers.get('CF-Connecting-IP') || 'bilinmiyor';
+        if (!pushRateOk('anon:' + ip, 30))
+            return json({ success: false, error: 'Çok fazla istek.' }, 429);
+        let b = {};
+        try {
+            b = await request.json();
+        }
+        catch {
+            b = {};
+        }
+        const token = typeof b.token === 'string' ? b.token : '';
+        if (token.length < 50 || token.length > 4096 || !/^[A-Za-z0-9_:.\-]+$/.test(token))
+            return json({ success: false, error: 'Geçersiz cihaz jetonu.' }, 400);
+        try {
+            const access = await getServiceAccountToken(env);
+            const err = await iidBatch(access, 'batchAdd', PUSH_TOPIC, token);
+            if (err)
+                return json({ success: false, error: 'Abonelik başarısız: ' + err }, 502);
+            await recordDevice(env, '', token);
+            return json({ success: true });
+        }
+        catch (e) {
+            console.error('[push/register-anon]', e);
+            return json({ success: false, error: 'Sunucu hatası.' }, 500);
+        }
+    }
     const auth = request.headers.get('Authorization') || '';
     const idToken = auth.startsWith('Bearer ') ? auth.slice(7) : '';
     const user = idToken ? await verifyFirebaseToken(idToken) : null;
