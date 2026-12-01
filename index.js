@@ -1619,6 +1619,54 @@ async function handlePush(request, env, cors, path) {
             }
             return json({ success: true, id: nid, hedefCihaz: hedef.cihaz, hedefKullanici: hedef.kullanici });
         }
+        // ---- Belirli kullanıcı(lar)a özel bildirim (yalnızca yönetici): uygulama içi kayıt + o kişilerin cihazlarına push
+        if (path === '/api/push/send-user') {
+            const r = await staffRole();
+            if (!r || !['admin', 'yonetici'].includes(r))
+                return json({ success: false, error: 'Bu işlem için yetkiniz yok.' }, 403);
+            if (!pushRateOk('sendu:' + user.uid, 60))
+                return json({ success: false, error: 'Çok fazla bildirim gönderildi. Biraz sonra deneyin.' }, 429);
+            const title = String(body.title || '').trim().slice(0, 100);
+            const text = String(body.body || '').trim().slice(0, 300);
+            if (!title || !text)
+                return json({ success: false, error: 'Başlık ve mesaj gerekli.' }, 400);
+            const uids = Array.isArray(body.uids)
+                ? [...new Set(body.uids.map((u) => String(u)))].filter((u) => /^[A-Za-z0-9_-]{6,128}$/.test(u)).slice(0, 20)
+                : [];
+            if (!uids.length)
+                return json({ success: false, error: 'Kullanıcı seçilmedi.' }, 400);
+            const actionTab = typeof body.actionTab === 'string' ? body.actionTab.slice(0, 30) : 'bildirimler';
+            const subTab = typeof body.subTab === 'string' ? body.subTab.slice(0, 30) : undefined;
+            const relatedId = typeof body.relatedId === 'string' ? body.relatedId.slice(0, 120) : undefined;
+            const cutoff = Date.now() - 45 * 86400000;
+            const sonuc = [];
+            for (const uid of uids) {
+                const kayit = await fsGetService(env, `plus_users/${uid}`);
+                if (!kayit) {
+                    sonuc.push({ uid, ok: false, cihaz: 0, hata: 'Kullanıcı bulunamadı' });
+                    continue;
+                }
+                let cihaz = 0;
+                try {
+                    const rows = await fsRunQuery(env, {
+                        from: [{ collectionId: 'plus_push_cihazlar' }],
+                        where: { fieldFilter: { field: { fieldPath: 'uid' }, op: 'EQUAL', value: { stringValue: uid } } },
+                        select: { fields: [{ fieldPath: 'lastSeenMs' }] },
+                        limit: 50,
+                    });
+                    cihaz = rows.filter((x) => Number(x.lastSeenMs || 0) >= cutoff).length;
+                }
+                catch { /* sayı yalnızca bilgi amaçlı */ }
+                try {
+                    await deliver(env, { topic: `u-${uid}`, title, body: text, notifType: 'ozel', actionTab, subTab, relatedId, uids: [uid] });
+                    sonuc.push({ uid, ok: true, cihaz });
+                }
+                catch (e) {
+                    sonuc.push({ uid, ok: false, cihaz, hata: String((e && e.message) || e).slice(0, 120) });
+                }
+            }
+            return json({ success: true, gonderilen: sonuc.filter((x) => x.ok).length, sonuc });
+        }
         // ---- Olay tabanlı bildirimler
         if (path === '/api/push/event') {
             const type = String(body.type || '');
